@@ -1,0 +1,75 @@
+{
+  "state": {
+    "end_effector_position": {
+      "start": 0,
+      "end": 3,
+      "absolute": true,
+      "original_key": "observation.state"
+    },
+    "end_effector_rotation": {
+      "start": 3,
+      "end": 6,
+      "absolute": true,
+      "original_key": "observation.state"
+    },
+    "gripper_position": {
+      "start": 6,
+      "end": 7,
+      "absolute": true,
+      "original_key": "observation.state"
+    }
+  },
+  "action": {
+    "end_effector_position": {
+      "start": 0,
+      "end": 3,
+      "absolute": false,
+      "original_key": "action"
+    },
+    "end_effector_rotation": {
+      "start": 3,
+      "end": 6,
+      "absolute": false,
+      "original_key": "action"
+    },
+    "gripper_close": {
+      "start": 6,
+      "end": 7,
+      "absolute": true,
+      "original_key": "action"
+    }
+  },
+  "video": {
+    "exterior_image_1_left": {
+      "original_key": "observation.images.34022131_left"
+    },
+    "wrist_image_left": {
+      "original_key": "observation.images.11845904_left"
+    }
+  },
+  "annotation": {
+    "human.action.task_description": {
+      "original_key": "task_index"
+    },
+    "human.validity": {}
+  },
+  "tactile": {
+    "left": {
+      "original_key": "observation.tactile.left",
+      "start": 0,
+      "end": 15
+    },
+    "right": {
+      "original_key": "observation.tactile.right",
+      "start": 0,
+      "end": 15
+    }
+  },
+  "torque": {
+    "torque": {
+      "original_key": "observation.torque",
+      "start": 0,
+      "end": 7
+    }
+  }
+}

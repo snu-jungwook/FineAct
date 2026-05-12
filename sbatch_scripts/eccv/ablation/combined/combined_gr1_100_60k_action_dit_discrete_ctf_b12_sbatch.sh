@@ -1,0 +1,100 @@
+#!/bin/bash
+#SBATCH --job-name=groot_combined_gr1_100demos_action_dit_discrete_ctf_b12_eccv_rebuttal
+#SBATCH --nodes=1
+#SBATCH --gpus=2
+#SBATCH --partition=sjw_alinlab
+#SBATCH --output=out/%j-groot_combined_gr1_100demos_action_dit_discrete_ctf_b12_eccv_rebuttal.out
+#SBATCH --error=out/%j-groot_combined_gr1_100demos_action_dit_discrete_ctf_b12_eccv_rebuttal.err
+#SBATCH --comment "groot_combined_gr1_100demos_action_dit_discrete_ctf_b12_eccv_rebuttal"
+
+set -ex
+export PATH="$HOME/.local/bin:$PATH"
+export WANDB_API_KEY="${WANDB_API_KEY:?set WANDB_API_KEY}"
+export HF_TOKEN="${HF_TOKEN:?set HF_TOKEN}"
+
+
+source /sjw_alinlab1/home/jungwook/miniconda3/bin/activate gr00t
+
+STAGE1_CKPT_DIR="checkpoints_eccv_rebuttal/stage1_action_dit_discrete_ctf/gr1_100demos_b12"
+STAGE2_CKPT_DIR="checkpoints_eccv_rebuttal/stage2_ft_gr1_100demos/stage1_qpt_60k_action_dit_discrete_ctf_b12"
+DATA_DIR=/storage1/sjw_dataset/dataset/robocasa_gr1_tabletop/sim_100demos
+
+# ============================================================================
+# Stage 1: pretrain QFormer + DiT (discrete CTF aux loss on)
+#   ctf-num-levels=3, ctf-num-bins=12  (fine-grained=12^3=1728 effective bins)
+# ============================================================================
+python scripts/gr00t_finetune_flare_qformer_action_dit_discrete_ctf.py \
+    --dataset-path $DATA_DIR \
+    --output-dir $STAGE1_CKPT_DIR \
+    --data-config fourier_gr1_arms_waist_flare \
+    --embodiment-tag new_embodiment \
+    --base-model-path "nvidia/GR00T-N1.5-3B" \
+    --run-name "stage1_gr1_100_action_dit_discrete_ctf_b12_GR00T_N1.5" \
+    --num-gpus 2 \
+    --batch-size 32 \
+    --max-steps 60000 \
+    --save-steps 10000 \
+    --training-stage stage1 \
+    --use-qformer \
+    --num-qformer-queries 64 \
+    --num-reasoning-tokens 0 \
+    --qformer-num-layers 4 \
+    --qformer-num-heads 8 \
+    --qformer-dropout 0.0 \
+    --qformer-mlp-ratio 4.0 \
+    --qformer-align-layers 12 \
+    --qformer-loss-lambda 0 \
+    --flare-align-layers 12 \
+    --flare-loss-lambda 0 \
+    --dit-action-loss-lambda 1 \
+    --vision-token-num 0 \
+    --no-load-action-head \
+    --video-backend "decord" \
+    --openvla-discrete-action-loss-lambda 1.0 \
+    --openvla-num-bins 256 \
+    --openvla-discrete-head-hidden-ratio 4.0 \
+    --openvla-modality-json-path "/storage1/sjw_dataset/dataset/robocasa_gr1_tabletop/sim_100demos/meta/modality.json" \
+    --openvla-discrete-action-dim 29 \
+    --openvla-action-keys "left_arm" "right_arm" "left_hand" "right_hand" "waist" \
+    --openvla-per-step-action-min -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1  \
+    --openvla-per-step-action-max 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 \
+    --ctf-num-levels 3 \
+    --ctf-num-bins 12
+
+# ============================================================================
+# Stage 2: fine-tune from stage1 QFormer (frozen), discrete CTF aux loss off
+#   ctf-num-levels/bins kept at (3,12) for arch parity (heads are unused at λ=0)
+# ============================================================================
+python scripts/gr00t_finetune_flare_qformer_action_dit_discrete_ctf.py \
+    --dataset-path $DATA_DIR \
+    --output-dir $STAGE2_CKPT_DIR \
+    --data-config fourier_gr1_arms_waist_flare \
+    --embodiment-tag new_embodiment \
+    --base-model-path "nvidia/GR00T-N1.5-3B" \
+    --run-name "stage2_ft_gr1_100demos_qpt_60k_action_dit_discrete_ctf_b12_GR00T_N1.5" \
+    --num-gpus 2 \
+    --batch-size 32 \
+    --max-steps 60000 \
+    --save-steps 10000 \
+    --training-stage stage2 \
+    --use-qformer \
+    --num-qformer-queries 64 \
+    --num-reasoning-tokens 64 \
+    --qformer-num-layers 4 \
+    --qformer-num-heads 8 \
+    --qformer-dropout 0.0 \
+    --qformer-mlp-ratio 4.0 \
+    --qformer-align-layers 12 \
+    --qformer-loss-lambda 0.2 \
+    --flare-align-layers 12 \
+    --flare-loss-lambda 0 \
+    --vision-token-num 0 \
+    --dit-action-loss-lambda 1 \
+    --no-load-action-head \
+    --freeze-qformer-stage2 \
+    --qformer-checkpoint-path /sjw_alinlab1/home/jungwook/Isaac-GR00T/${STAGE1_CKPT_DIR}/checkpoint-60000 \
+    --openvla-discrete-action-loss-lambda 0 \
+    --keep_pretrained_action_head_when_no_load \
+    --video-backend "decord" \
+    --ctf-num-levels 3 \
+    --ctf-num-bins 12
