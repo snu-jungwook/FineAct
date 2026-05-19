@@ -163,7 +163,11 @@ def get_frames_by_timestamps(
                 del reader
             # ----- PATCH end -----
 
-        if len(timestamps) != len(loaded_ts) and timestamps[0] == timestamps[1]:
+        if (
+            len(timestamps) >= 2
+            and len(timestamps) != len(loaded_ts)
+            and timestamps[0] == timestamps[1]
+        ):
             loaded_frames = loaded_frames * 2
             loaded_ts = loaded_ts * 2
 
@@ -174,6 +178,50 @@ def get_frames_by_timestamps(
             print("timestamps", timestamps)
             raise ValueError(f"len(loaded_ts) != len(timestamps): {len(loaded_ts)} != {len(timestamps)}")
 
+        return frames.transpose(0, 2, 3, 1)
+    elif video_backend == "torchvision_av_nearest":
+        # Same as torchvision_av (PyAV under the hood) but uses nearest-neighbor
+        # matching (like the decord branch above) instead of exact float-equality
+        # matching. Needed for OXE-LeRobot mp4s where the parquet-stored
+        # timestamps differ slightly from the PyAV-computed frame pts due to
+        # float32->float64 promotion or stream-start-time quirks.
+        # Behavior on inputs where exact match would have succeeded is identical
+        # (argmin picks the frame whose pts == requested ts).
+        torchvision.set_video_backend("pyav")
+        reader = torchvision.io.VideoReader(video_path, "video")
+        all_pts: list = []
+        all_frames: list = []
+        try:
+            for frame in reader:
+                all_pts.append(frame["pts"])
+                all_frames.append(frame["data"].numpy())
+        finally:
+            try:
+                container = getattr(reader, "container", None)
+                if container is not None:
+                    for stream in container.streams:
+                        cc = getattr(stream, "codec_context", None)
+                        if cc is not None:
+                            try:
+                                cc.close()
+                            except Exception:
+                                pass
+                    try:
+                        container.close()
+                    except Exception:
+                        pass
+            finally:
+                del reader
+
+        if not all_pts:
+            raise ValueError(
+                f"torchvision_av_nearest: no frames decoded from {video_path}"
+            )
+        pts_arr = np.asarray(all_pts, dtype=np.float64)
+        ts_arr = np.asarray(timestamps, dtype=np.float64)
+        # For each requested ts, pick the frame with the smallest |pts - ts|.
+        indices = np.abs(pts_arr[:, None] - ts_arr[None, :]).argmin(axis=0)
+        frames = np.stack([all_frames[i] for i in indices], axis=0)
         return frames.transpose(0, 2, 3, 1)
     else:
         raise NotImplementedError

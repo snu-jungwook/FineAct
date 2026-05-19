@@ -16,9 +16,9 @@
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Literal
+from typing import List, Literal, Optional
 
 import torch
 import tyro
@@ -28,7 +28,6 @@ from gr00t.data.dataset import LeRobotMixtureDataset, LeRobotSingleDataset
 from gr00t.data.schema import EmbodimentTag
 from gr00t.experiment.data_config import DATA_CONFIG_MAP
 from gr00t.experiment.runner import TrainRunner
-from gr00t.model.gr00t_n1_flare_qformer_action_dit import GR00T_N1_5
 from gr00t.model.transforms import EMBODIMENT_TAG_MAPPING
 from gr00t.utils.peft import get_lora_model
 
@@ -38,8 +37,19 @@ class ArgsConfig:
     """Configuration for GR00T model fine-tuning."""
 
     # Dataset parameters
-    dataset_path: List[str]
-    """Path to the dataset directory or directories"""
+    dataset_path: List[str] = field(default_factory=list)
+    """Path to the dataset directory or directories. Optional when --dataset-mix is provided."""
+
+    dataset_mix: Optional[str] = None
+    """Named pretrain mixture from gr00t.data.g0_pretrain_mix.DATASET_MIXES (e.g. 'g0_pretrain_v1').
+    If set, overrides --dataset-path / --data-config / --embodiment-tag — each dataset in the
+    mixture gets its own per-tag modality config and embodiment tag."""
+
+    pt_openx_root: str = "/data/shared_dataset/g0_pretrain_dataset/openx_lerobot"
+    """Root directory containing OXE LeRobot subdirs (used only with --dataset-mix)."""
+
+    pt_gr1_sim_root: str = "/data/shared_dataset/GR00T-X-Embodiment-Sim"
+    """Root directory containing gr1_unified.* subdirs (used only with --dataset-mix)."""
 
     output_dir: str = "/tmp/gr00t"
     """Directory to save model checkpoints."""
@@ -69,6 +79,20 @@ class ArgsConfig:
 
     action_dim: int = 32
     """Action dimension for model/action-head config."""
+
+    max_num_embodiments: int = 32
+    """Number of embodiment slots in the action head's per-embodiment projectors
+    (state_encoder / action_encoder / action_decoder). Must be > max embodiment_id
+    seen at training time. Default 32 matches upstream; bump (e.g. 64) when a
+    mixture (g0_pretrain_v1) includes embodiment_ids ≥ 32 (humanoid_everyday_g1=32,
+    humanoid_everyday_h1=33, action_net=34, neural_gr1=35)."""
+
+    ddp_find_unused_parameters: bool = False
+    """Pass-through to TrainingArguments. Set True only when forward leaves some
+    parameters un-touched per step — e.g. stage1 with --dataset-mix uses
+    per-embodiment-slot CategorySpecificLinear, so each batch only touches a
+    subset of slots. Off by default to avoid the DDP unused-param tracking
+    overhead."""
 
     tune_llm: bool = False
     """Whether to fine-tune the language model backbone."""
@@ -206,6 +230,58 @@ class ArgsConfig:
     flare_input_time: Literal["current", "future"] = "future"
     """Input time for FLARE: 'future' (use future_backbone_output) or 'current' (use backbone_output)"""
 
+    # ============================================================================ #
+    # SigLIP2 path for QFormer input
+    # ============================================================================ #
+    use_siglip_for_qformer: bool = False
+    """If True, replace the VLM-derived QFormer input with a SigLIP2-large-patch16-256
+    encoder + 4-layer self-attention fusion (256 vision + 32 text → 288 tokens) feeding
+    QFormer cross-attention. Stage2 still uses the GR00T VLM backbone for DiT cross-attn
+    context. SigLIP is frozen in both stages; in stage2 the QFormer + VL fusion are also
+    frozen when --freeze-qformer-stage2 is set."""
+
+    qformer_use_siglip_vl_fusion: bool = True
+    """Whether to project SigLIP vision+text tokens and fuse them with a self-attention
+    transformer before QFormer cross-attention (used only when --use-siglip-for-qformer)."""
+
+    qformer_vl_fusion_num_layers: int = 4
+    """Number of self-attention layers in the SigLIP→QFormer fusion transformer."""
+
+    qformer_vl_fusion_num_heads: int = 8
+    """Heads in the SigLIP→QFormer fusion transformer."""
+
+    qformer_vl_fusion_head_dim: int = 128
+    """Per-head dim in the SigLIP→QFormer fusion transformer (must satisfy heads*head_dim==hidden_dim)."""
+
+    qformer_vl_fusion_dropout: float = 0.0
+    """Dropout in the SigLIP→QFormer fusion transformer."""
+
+    qformer_hidden_dim: int = 1024
+    """Hidden dim for QFormer queries and VL fusion. Matches SigLIP2-large hidden=1024."""
+
+    qformer_vision_embed_dim: int = 1024
+    """SigLIP2 vision token embedding dim."""
+
+    qformer_text_embed_dim: int = 1024
+    """SigLIP2 text token embedding dim."""
+
+    siglip2_images_per_batch: int = 3
+    """Number of images per batch used by the SigLIP path (multi-view) when fusing."""
+
+    tune_siglip_stage1: bool = False
+    """If True (and --use-siglip-for-qformer and --training-stage stage1), the SigLIP
+    vision and text encoders are jointly trained with QFormer + DiT in stage1. Stage2
+    always keeps SigLIP frozen regardless. Default False preserves the previous
+    behavior (SigLIP frozen in both stages)."""
+
+    dit_cross_attention_dim: Optional[int] = None
+    """If set (int), overrides DiT cross-attention K/V dim AND backbone_embedding_dim
+    (both feed DiT cross-attn and are kept in sync). Use this in stage1 with
+    --qformer-hidden-dim=N to run an all-N-dim SigLIP→QFormer→DiT pipeline with
+    qformer_to_dit_proj as Identity (no projection). Leave unset in stage2 to keep
+    GR00T-N1.5-3B's pretrained DiT (cross_attention_dim=2048). Only applies when
+    --no-load-action-head is set (action head is re-constructed from cfg)."""
+
     enable_queued_config_override: bool = False
     """If True, apply in-code config overrides (useful for long SLURM queue waits)."""
 
@@ -258,8 +334,31 @@ def main(config: ArgsConfig):
     modality_configs = data_config_cls.modality_config()
     transforms = data_config_cls.transform()
 
-    # 1.2 data loader: we will use either single dataset or mixture dataset
-    if len(config.dataset_path) == 1:
+    # 1.2 data loader: dataset_mix > multi-path > single-path
+    if config.dataset_mix is None and len(config.dataset_path) == 0:
+        raise ValueError(
+            "Must specify either --dataset-mix or --dataset-path (no dataset source provided)"
+        )
+    if config.dataset_mix is not None:
+        from gr00t.data.g0_pretrain_mix import build_dataset_list
+
+        data_mixture = build_dataset_list(
+            mix_name=config.dataset_mix,
+            openx_root=config.pt_openx_root,
+            gr1_sim_root=config.pt_gr1_sim_root,
+            video_backend=config.video_backend,
+            action_horizon=config.action_horizon,
+        )
+        train_dataset = LeRobotMixtureDataset(
+            data_mixture=data_mixture,
+            mode="train",
+            balance_dataset_weights=config.balance_dataset_weights,
+            balance_trajectory_weights=config.balance_trajectory_weights,
+            seed=config.seed,
+            metadata_config={"percentile_mixing_method": "weighted_average"},
+        )
+        print(f"[MIX] Loaded {len(data_mixture)} datasets via --dataset-mix={config.dataset_mix}")
+    elif len(config.dataset_path) == 1:
         train_dataset = LeRobotSingleDataset(
             dataset_path=config.dataset_path[0],
             modality_configs=modality_configs,
@@ -298,7 +397,14 @@ def main(config: ArgsConfig):
         print(f"Loaded {len(single_datasets)} datasets, with {config.dataset_path} ")
 
     # ------------ step 2: load model ------------
-    model = GR00T_N1_5.from_pretrained(
+    if config.use_siglip_for_qformer:
+        from gr00t.model_FINEACT.gr00t_n1_flare_siglip_qformer_action_dit import GR00T_N1_5
+        print(f"[MODEL] Using SigLIP path: gr00t.model_FINEACT.gr00t_n1_flare_siglip_qformer_action_dit")
+    else:
+        from gr00t.model.gr00t_n1_flare_qformer_action_dit import GR00T_N1_5
+        print(f"[MODEL] Using VLM path: gr00t.model.gr00t_n1_flare_qformer_action_dit")
+
+    from_pretrained_kwargs = dict(
         pretrained_model_name_or_path=config.base_model_path,
         action_horizon=config.action_horizon,
         action_dim=config.action_dim,
@@ -333,7 +439,25 @@ def main(config: ArgsConfig):
         # Time configuration for inputs
         qformer_input_time=config.qformer_input_time,
         flare_input_time=config.flare_input_time,
+        max_num_embodiments=config.max_num_embodiments,
     )
+
+    if config.use_siglip_for_qformer:
+        from_pretrained_kwargs.update(
+            qformer_use_siglip_vl_fusion=config.qformer_use_siglip_vl_fusion,
+            qformer_vl_fusion_num_layers=config.qformer_vl_fusion_num_layers,
+            qformer_vl_fusion_num_heads=config.qformer_vl_fusion_num_heads,
+            qformer_vl_fusion_head_dim=config.qformer_vl_fusion_head_dim,
+            qformer_vl_fusion_dropout=config.qformer_vl_fusion_dropout,
+            qformer_hidden_dim=config.qformer_hidden_dim,
+            qformer_vision_embed_dim=config.qformer_vision_embed_dim,
+            qformer_text_embed_dim=config.qformer_text_embed_dim,
+            siglip2_images_per_batch=config.siglip2_images_per_batch,
+            tune_siglip_stage1=config.tune_siglip_stage1,
+            dit_cross_attention_dim=config.dit_cross_attention_dim,
+        )
+
+    model = GR00T_N1_5.from_pretrained(**from_pretrained_kwargs)
 
     # Set the model's compute_dtype to bfloat16
     model.compute_dtype = "bfloat16"
@@ -380,7 +504,7 @@ def main(config: ArgsConfig):
         report_to=config.report_to,
         seed=config.seed,
         do_eval=False,
-        ddp_find_unused_parameters=False,
+        ddp_find_unused_parameters=config.ddp_find_unused_parameters,
         ddp_bucket_cap_mb=100,
         torch_compile_mode=None,
     )

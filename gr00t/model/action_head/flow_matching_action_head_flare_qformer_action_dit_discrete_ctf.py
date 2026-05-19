@@ -24,7 +24,7 @@ from torch import nn
 from torch.distributions import Beta
 from transformers import PretrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
-from typing import Optional, List
+from typing import Any, Dict, List, Optional
 from gr00t.model.action_head.action_encoder import (
     SinusoidalPositionalEncoding,
     swish,
@@ -400,15 +400,74 @@ class FlowmatchingActionHeadConfig(PretrainedConfig):
     ctf_num_levels: int = field(default=3, metadata={"help": "Number of coarse-to-fine levels"})
     ctf_num_bins: int = field(default=8, metadata={"help": "Number of bins per level for continuous actions"})
 
+    debug_discrete_head_usage: bool = field(
+        default=False,
+        metadata={"help": (
+            "Per-step debug log: which per-embodiment discrete heads are activated this batch, "
+            "which exist but were not touched this step, and the per-rank cumulative set of "
+            "embodiment_ids that have never been seen since training started. Used to detect "
+            "the silent-untrained-head failure mode when running with --dataset-mix."
+        )},
+    )
+
+    zero_touch_unused_discrete_heads: bool = field(
+        default=False,
+        metadata={"help": (
+            "When --dataset-mix is active and per_emb_discrete_heads is built, each batch only "
+            "touches a subset of emb_ids → heads for other emb_ids get .grad=None → DDP "
+            "'parameters did not receive grad' error in default (find_unused=False) mode. "
+            "Enabling this adds a zero-magnitude term (Σ p.sum() * 0.0) over all parameters of "
+            "untouched heads to the loss, so every head's param participates in the autograd "
+            "graph and receives a 0 gradient → DDP sees all params 'used' → no error. The 0 "
+            "gradient has no effect on the optimizer step. Off by default to keep cost zero "
+            "for runs that don't need it."
+        )},
+    )
+
+    merge_eef_discrete_heads: bool = field(
+        default=False,
+        metadata={"help": (
+            "Share one set of DiscreteActionHead modules across all EEF (end-effector) "
+            "embodiments in per_embodiment_discrete_specs. An embodiment qualifies as EEF "
+            "when its spec has action_dim==7 and discrete_indices==[6] (the _EEF_ACTION_3 "
+            "signature: eef_position + eef_rotation + gripper_close). When enabled, the first "
+            "EEF emb_id builds a canonical ModuleList registered under the string key "
+            "'eef_shared' in per_emb_discrete_heads, and every other EEF emb_id routes to "
+            "that same key via per_emb_head_key. per_step_min/max stays per-emb (used for "
+            "target normalization in the loss, not for head weights), so per-dataset action "
+            "ranges remain distinguishable. Reduces parameter count proportionally to the "
+            "EEF subset of the mixture. Non-EEF embodiments are unchanged. Off by default."
+        )},
+    )
+
+    # [NEW] Per-embodiment discrete heads (mix-only path).
+    # When set, the action_head builds an independent set of DiscreteActionHead
+    # modules per embodiment_id, each sized to that embodiment's action_dim.
+    # Forward groups samples by embodiment_id and applies the matching head set.
+    # Format: {emb_id (int): {"action_dim": int,
+    #                          "discrete_indices": List[int],
+    #                          "per_step_min": List[float] (len=action_dim),
+    #                          "per_step_max": List[float] (len=action_dim)}}.
+    # Leave as None to use the legacy single-head path (action_dim from the
+    # top-level openvla_* fields). Only consulted when openvla_discrete_action_loss_lambda > 0.
+    per_embodiment_discrete_specs: Optional[Dict[int, Dict[str, Any]]] = field(default=None, metadata={"help": "Per-embodiment discrete head specs. Activate via training script when --dataset-mix is set; otherwise leave None."})
+
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         for key, value in kwargs.items():
             setattr(self, key, value)
-        
+
         # Initialize discrete_action_indices if not set
         if not hasattr(self, 'discrete_action_indices') or self.discrete_action_indices is None:
             self.discrete_action_indices = []
+
+        # Coerce per_embodiment_discrete_specs keys back to int after JSON round-trip
+        # (PretrainedConfig serialization stringifies dict int keys).
+        if getattr(self, 'per_embodiment_discrete_specs', None) is not None:
+            self.per_embodiment_discrete_specs = {
+                int(k): v for k, v in self.per_embodiment_discrete_specs.items()
+            }
 
 
 class FlowmatchingActionHead(nn.Module):
@@ -511,8 +570,14 @@ class FlowmatchingActionHead(nn.Module):
         # OpenVLA-style Discrete Action Heads - Auto-configure from modality.json
         # ============================================================================ #
         if config.openvla_discrete_action_loss_lambda > 0.0:
-            # Auto-configure from modality.json if needed
-            if config.openvla_per_step_action_min is None or config.openvla_per_step_action_max is None or not config.discrete_action_indices:
+            _use_per_emb = getattr(config, 'per_embodiment_discrete_specs', None) is not None
+            # Auto-configure from modality.json if needed (legacy single-head path only —
+            # per-embodiment mode provides every dim/min/max/indices via its spec dict).
+            if (not _use_per_emb) and (
+                config.openvla_per_step_action_min is None
+                or config.openvla_per_step_action_max is None
+                or not config.discrete_action_indices
+            ):
                 import json
                 import os
                 
@@ -587,44 +652,120 @@ class FlowmatchingActionHead(nn.Module):
             discrete_head_hidden_size = int(config.backbone_embedding_dim * config.openvla_discrete_head_hidden_ratio)
             print(f"OpenVLA Discrete Action Loss Enabled (lambda={config.openvla_discrete_action_loss_lambda})")
             print(f"  - Discrete Head Hidden Size: {discrete_head_hidden_size} (ratio={config.openvla_discrete_head_hidden_ratio})")
-            
-            self.discrete_heads = nn.ModuleList()
-            self.is_dim_discrete = [False] * config.openvla_discrete_action_dim
-            # Helper to check if index is in discrete list
-            # Handle negative indices (e.g. -1 for last dim)
-            discrete_indices_set = set()
-            for idx in config.discrete_action_indices:
-                if idx < 0: idx += config.openvla_discrete_action_dim
-                discrete_indices_set.add(idx)
 
-            for i in range(config.openvla_discrete_action_dim):
-                if i in discrete_indices_set:
-                    # [Case A] Native Discrete (Gripper)
-                    output_classes = 2 # or from config
-                    self.is_dim_discrete[i] = True
-                    print(f"  - Dim {i}: Native Discrete Mode, Classes={output_classes}")
-                    
-                    # Native Discrete는 Level 1개만 있어도 충분
-                    num_levels_for_head = 1 
-                else:
-                    # [Case B] Continuous -> Coarse-to-Fine
-                    # 중요: Output Class는 전체 bin(256)이 아니라 레벨 당 bin(8) 개수입니다.
-                    output_classes = config.ctf_num_bins 
-                    self.is_dim_discrete[i] = False
-                    print(f"  - Dim {i}: Coarse-to-Fine Mode, Levels={config.ctf_num_levels}, Bins={output_classes}")
-                    
-                    num_levels_for_head = config.ctf_num_levels
-
-                # Create DiscreteActionHead
-                head = DiscreteActionHead(
+            def _build_head(output_classes, num_levels_for_head):
+                return DiscreteActionHead(
                     input_dim=config.backbone_embedding_dim,
                     hidden_dim=discrete_head_hidden_size,
                     output_classes=output_classes,
-                    num_levels=num_levels_for_head, # Head별로 필요한 레벨 수 전달
-                    dropout=0.1
+                    num_levels=num_levels_for_head,
+                    dropout=0.1,
                 )
-                self.discrete_heads.append(head)
-            print(f"openvla_discrete_action_dim: {config.openvla_discrete_action_dim}, is_dim_discrete: {self.is_dim_discrete}, discrete_indices_set: {discrete_indices_set}, openvla_per_step_action_min: {config.openvla_per_step_action_min}, openvla_per_step_action_max: {config.openvla_per_step_action_max}")
+
+            def _build_head_list(action_dim, discrete_indices, label_prefix=""):
+                heads = nn.ModuleList()
+                is_dim_discrete = [False] * action_dim
+                idx_set = set()
+                for idx in discrete_indices:
+                    if idx < 0:
+                        idx += action_dim
+                    idx_set.add(idx)
+                for i in range(action_dim):
+                    if i in idx_set:
+                        output_classes = 2
+                        is_dim_discrete[i] = True
+                        num_levels_for_head = 1
+                        print(f"  - {label_prefix}Dim {i}: Native Discrete Mode, Classes={output_classes}")
+                    else:
+                        output_classes = config.ctf_num_bins
+                        is_dim_discrete[i] = False
+                        num_levels_for_head = config.ctf_num_levels
+                        print(f"  - {label_prefix}Dim {i}: Coarse-to-Fine Mode, Levels={config.ctf_num_levels}, Bins={output_classes}")
+                    heads.append(_build_head(output_classes, num_levels_for_head))
+                return heads, is_dim_discrete
+
+            if getattr(config, 'per_embodiment_discrete_specs', None) is not None:
+                # ---- Per-embodiment heads (mix path) ----
+                # Each embodiment_id gets its own ModuleList of DiscreteActionHead
+                # sized to that embodiment's action_dim, with its own discrete_indices
+                # and per-step min/max stats. Forward groups samples by embodiment_id
+                # and applies the matching set.
+                #
+                # ``per_emb_discrete_heads`` is a ModuleDict whose keys are canonical
+                # strings (usually str(emb_id), or 'eef_shared' under --merge-eef-
+                # discrete-heads). ``per_emb_head_key`` is a plain dict that maps each
+                # emb_id to its canonical key — this indirection lets multiple emb_ids
+                # share a single ModuleList without duplicating it in the ModuleDict
+                # (which would break state_dict round-tripping).
+                self.per_emb_discrete_heads = nn.ModuleDict()
+                self.per_emb_head_key: Dict[int, str] = {}
+                self.per_emb_is_dim_discrete: Dict[int, List[bool]] = {}
+                self.per_emb_action_dim: Dict[int, int] = {}
+                self.per_emb_per_step_min: Dict[int, List[float]] = {}
+                self.per_emb_per_step_max: Dict[int, List[float]] = {}
+                self.discrete_heads = None  # legacy attribute unused in this mode
+                self.is_dim_discrete = None
+                _merge_eef = getattr(config, 'merge_eef_discrete_heads', False)
+                _eef_canonical_key: Optional[str] = None
+                _eef_canonical_is_discrete: Optional[List[bool]] = None
+                print(
+                    f"Per-embodiment discrete heads ENABLED for "
+                    f"{len(config.per_embodiment_discrete_specs)} embodiments "
+                    f"(merge_eef={_merge_eef})"
+                )
+                for emb_id, spec in config.per_embodiment_discrete_specs.items():
+                    emb_id = int(emb_id)
+                    a_dim = int(spec["action_dim"])
+                    # Ignore spec.discrete_indices on purpose: actions are min-max
+                    # normalized to [-1, 1] floats upstream, so the native-discrete
+                    # branch in _accumulate_dim_losses (.long() cast + torch.mode +
+                    # 2-class CE) collapses to a degenerate target. Every dim is
+                    # handled via the continuous CTF branch instead.
+                    d_idx: List[int] = []
+                    p_min = list(spec.get("per_step_min") or ([-1.0] * a_dim))
+                    p_max = list(spec.get("per_step_max") or ([1.0] * a_dim))
+                    assert len(p_min) == a_dim and len(p_max) == a_dim, (
+                        f"per_step_min/max length must equal action_dim={a_dim} "
+                        f"for emb_id={emb_id} (got {len(p_min)}/{len(p_max)})"
+                    )
+                    # EEF signature = the _EEF_ACTION_3 layout (eef_position 3 +
+                    # eef_rotation 3 + gripper_close 1 = 7). action_dim==7 alone is
+                    # a sufficient discriminator in this mixture since non-EEF
+                    # embodiments (GR1, humanoid_*, joint-only specs) have different
+                    # dims.
+                    is_eef = (a_dim == 7)
+                    print(f"[per-emb {emb_id}] action_dim={a_dim}, is_eef={is_eef}")
+                    if _merge_eef and is_eef:
+                        if _eef_canonical_key is None:
+                            heads, is_discrete = _build_head_list(a_dim, d_idx, label_prefix="eef_shared ")
+                            _eef_canonical_key = "eef_shared"
+                            _eef_canonical_is_discrete = is_discrete
+                            self.per_emb_discrete_heads[_eef_canonical_key] = heads
+                            print(f"[merge_eef] built canonical EEF heads from emb_id={emb_id} -> key='{_eef_canonical_key}'")
+                        else:
+                            is_discrete = _eef_canonical_is_discrete
+                            print(f"[merge_eef] emb_id={emb_id} -> reuse '{_eef_canonical_key}' (canonical from earlier emb)")
+                        head_key = _eef_canonical_key
+                    else:
+                        head_key = str(emb_id)
+                        heads, is_discrete = _build_head_list(a_dim, d_idx, label_prefix=f"emb{emb_id} ")
+                        self.per_emb_discrete_heads[head_key] = heads
+                    self.per_emb_head_key[emb_id] = head_key
+                    self.per_emb_is_dim_discrete[emb_id] = is_discrete
+                    self.per_emb_action_dim[emb_id] = a_dim
+                    self.per_emb_per_step_min[emb_id] = p_min
+                    self.per_emb_per_step_max[emb_id] = p_max
+            else:
+                # ---- Legacy single-head path (unchanged) ----
+                self.discrete_heads, self.is_dim_discrete = _build_head_list(
+                    config.openvla_discrete_action_dim,
+                    config.discrete_action_indices,
+                )
+                discrete_indices_set = set(
+                    (i if i >= 0 else i + config.openvla_discrete_action_dim)
+                    for i in config.discrete_action_indices
+                )
+                print(f"openvla_discrete_action_dim: {config.openvla_discrete_action_dim}, is_dim_discrete: {self.is_dim_discrete}, discrete_indices_set: {discrete_indices_set}, openvla_per_step_action_min: {config.openvla_per_step_action_min}, openvla_per_step_action_max: {config.openvla_per_step_action_max}")
 
         # ============================================================================ #
 
@@ -883,103 +1024,161 @@ class FlowmatchingActionHead(nn.Module):
             if self.config.openvla_discrete_action_loss_lambda > 0.0 and self.use_qformer and qformer_y_pred is not None:
                 discrete_losses = []
                 horizon = self.action_horizon
-                
-                # Coarse-to-Fine Constants
                 CTF_LEVELS = self.config.ctf_num_levels
                 CTF_BINS = self.config.ctf_num_bins
 
-                for dim_idx, head in enumerate(self.discrete_heads):
-                    
-                    # -----------------------------------------------------------
-                    # [Case A] Native Discrete (예: Gripper) - 기존 로직 유지
-                    # -----------------------------------------------------------
-                    if self.is_dim_discrete[dim_idx]:
-                        # 1. Prediction (Level, PrevAction 없이 호출 -> 기본값 사용)
-                        logits = head(qformer_y_pred) 
-                        
-                        # 2. Target Generation (Majority Vote)
-                        raw_vals = actions[:, :, dim_idx].long()
-                        target = torch.mode(raw_vals, dim=1).values
-                        
-                        num_classes = logits.shape[-1]
-                        target = torch.clamp(target, 0, num_classes - 1)
-                        
-                        # 3. Loss
-                        d_loss = F.cross_entropy(logits, target)
-                        discrete_losses.append(d_loss)
-                        #print(f"Dim {dim_idx} Native Discrete Loss: {d_loss.item()}")
-                    # -----------------------------------------------------------
-                    # [Case B] Continuous (Coarse-to-Fine Zoom-in)
-                    # -----------------------------------------------------------
-                    else:
-                        # 1. Target Scalar 값 준비 (Sum over time)
-                        # actions: (B, T, D) -> (B,)
-                        target_val_continuous = actions[:, :, dim_idx].sum(dim=1)
-                        
-                        # 2. Global Min/Max 설정 (Stats.json 활용)
-                        # Default fallback
-                        curr_min = -1.0 * horizon
-                        curr_max = 1.0 * horizon
-                        
-                        # Use provided stats
-                        if self.config.openvla_per_step_action_min is not None and dim_idx < len(self.config.openvla_per_step_action_min):
-                            curr_min = self.config.openvla_per_step_action_min[dim_idx] * horizon
-                        if self.config.openvla_per_step_action_max is not None and dim_idx < len(self.config.openvla_per_step_action_max):
-                            curr_max = self.config.openvla_per_step_action_max[dim_idx] * horizon
-                        
-                        # 배치 단위 처리를 위해 Tensor로 변환 및 확장 (B,)
-                        curr_min = torch.full((B,), curr_min, device=actions.device, dtype=actions.dtype)
-                        curr_max = torch.full((B,), curr_max, device=actions.device, dtype=actions.dtype)
-                        
-                        # 3. Previous Action Center 초기화 (Level 0 입력용, 0으로 시작)
-                        # 범위는 Normalized space (-1 ~ 1) 사용
-                        prev_action_center = torch.zeros((B, 1), device=actions.device, dtype=actions.dtype)
+                def _accumulate_dim_losses(
+                    sub_qformer, sub_actions, heads, is_dim_discrete,
+                    per_step_min, per_step_max,
+                ):
+                    """Append per-dim CTF / native-discrete losses for one sample group."""
+                    sub_B = sub_qformer.shape[0]
+                    for dim_idx, head in enumerate(heads):
+                        if is_dim_discrete[dim_idx]:
+                            # [Case A] Native Discrete (e.g. gripper) — majority vote target.
+                            logits = head(sub_qformer)
+                            raw_vals = sub_actions[:, :, dim_idx].long()
+                            target = torch.mode(raw_vals, dim=1).values
+                            num_classes = logits.shape[-1]
+                            target = torch.clamp(target, 0, num_classes - 1)
+                            d_loss = F.cross_entropy(logits, target)
+                            discrete_losses.append(d_loss)
+                        else:
+                            # [Case B] Continuous → Coarse-to-Fine zoom-in.
+                            target_val_continuous = sub_actions[:, :, dim_idx].sum(dim=1)
+                            cmin = -1.0 * horizon
+                            cmax = 1.0 * horizon
+                            if per_step_min is not None and dim_idx < len(per_step_min):
+                                cmin = per_step_min[dim_idx] * horizon
+                            if per_step_max is not None and dim_idx < len(per_step_max):
+                                cmax = per_step_max[dim_idx] * horizon
+                            curr_min = torch.full((sub_B,), cmin, device=sub_actions.device, dtype=sub_actions.dtype)
+                            curr_max = torch.full((sub_B,), cmax, device=sub_actions.device, dtype=sub_actions.dtype)
+                            prev_action_center = torch.zeros((sub_B, 1), device=sub_actions.device, dtype=sub_actions.dtype)
+                            for lvl in range(CTF_LEVELS):
+                                curr_range = curr_max - curr_min
+                                norm_val = (target_val_continuous - curr_min) / (curr_range + 1e-6)
+                                norm_val = torch.clamp(norm_val, 0.0, 1.0)
+                                target_bin = (norm_val * CTF_BINS).long()
+                                target_bin = torch.clamp(target_bin, 0, CTF_BINS - 1)
+                                logits = head(sub_qformer, level_idx=lvl, prev_action_center=prev_action_center)
+                                lvl_loss = F.cross_entropy(logits, target_bin)
+                                discrete_losses.append(lvl_loss)
+                                if lvl < CTF_LEVELS - 1:
+                                    bin_width = curr_range / CTF_BINS
+                                    bin_start = curr_min + (target_bin.float() * bin_width)
+                                    bin_center_phys = bin_start + (bin_width / 2.0)
+                                    prev_action_center = bin_center_phys.unsqueeze(1)
+                                    curr_min = bin_start
+                                    curr_max = bin_start + bin_width
 
-                        # 4. Level Loop (Zoom-in)
-                        for lvl in range(CTF_LEVELS):
-                            #print("Processing Dim", dim_idx, "Level", lvl, "Curr Min:", curr_min[0].item(), "Curr Max:", curr_max[0].item(), "Prev Center:", prev_action_center[0,0].item())
-                            # (a) 현재 범위 계산
-                            curr_range = curr_max - curr_min
-                            
-                            # (b) Target Bin 계산 (Teacher Forcing)
-                            # 현재 Min/Max 기준 0~1 정규화
-                            norm_val = (target_val_continuous - curr_min) / (curr_range + 1e-6)
-                            norm_val = torch.clamp(norm_val, 0.0, 1.0)
-                            
-                            # Bin Index (0 ~ 7)
-                            target_bin = (norm_val * CTF_BINS).long() # (B,)
-                            target_bin = torch.clamp(target_bin, 0, CTF_BINS - 1)
-                            
-                            # (c) Head Prediction (Condition 주입)
-                            logits = head(qformer_y_pred, level_idx=lvl, prev_action_center=prev_action_center)
-                            
-                            # (d) Loss Accumulation
-                            lvl_loss = F.cross_entropy(logits, target_bin)
-                            discrete_losses.append(lvl_loss)
-                            
-                            # (e) Prepare Next Level (Zoom-in Logic)
-                            if lvl < CTF_LEVELS - 1:
-                                # 선택된 Bin의 너비
-                                bin_width = curr_range / CTF_BINS
-                                
-                                # 선택된 Bin의 시작점 (Physical Value)
-                                bin_start = curr_min + (target_bin.float() * bin_width)
-                                
-                                # 선택된 Bin의 중심점 (Physical Value)
-                                bin_center_phys = bin_start + (bin_width / 2.0)
-                                
-                                prev_action_center = bin_center_phys.unsqueeze(1) # (B, 1)
-                                
-                                # Update Window for next level
-                                curr_min = bin_start
-                                curr_max = bin_start + bin_width
+                if getattr(self, 'per_emb_discrete_heads', None) is not None:
+                    # ---- Per-embodiment dispatch ----
+                    # Group samples by embodiment_id, then apply that embodiment's heads
+                    # to the matching action slice [:, :, :emb_action_dim].
+                    embodiment_id_flat = embodiment_id.view(-1)
+                    unique_emb_ids = torch.unique(embodiment_id_flat).tolist()
+
+                    if getattr(self.config, 'debug_discrete_head_usage', False):
+                        import torch.distributed as _dist
+                        _is_rank0 = (not _dist.is_initialized()) or _dist.get_rank() == 0
+                        _rank = _dist.get_rank() if _dist.is_initialized() else 0
+                        if not hasattr(self, '_dbg_step'):
+                            self._dbg_step = 0
+                            self._dbg_seen_emb_ids = set()
+                        self._dbg_step += 1
+                        # Use per_emb_action_dim.keys() as the canonical "all known emb_ids"
+                        # set — per_emb_discrete_heads.keys() can collapse multiple emb_ids
+                        # into one (e.g. 'eef_shared') under --merge-eef-discrete-heads.
+                        _all_emb_ids = set(int(k) for k in self.per_emb_action_dim.keys())
+                        _this_batch_ids = set(int(e) for e in unique_emb_ids if int(e) in _all_emb_ids)
+                        _unknown_ids = set(int(e) for e in unique_emb_ids if int(e) not in _all_emb_ids)
+                        self._dbg_seen_emb_ids.update(_this_batch_ids)
+                        _not_in_batch = sorted(_all_emb_ids - _this_batch_ids)
+                        _never_seen = sorted(_all_emb_ids - self._dbg_seen_emb_ids)
+                        print(
+                            f"[DBG_HEAD_USAGE rank={_rank} step={self._dbg_step}] "
+                            f"all_emb_ids={sorted(_all_emb_ids)} "
+                            f"head_keys={sorted(self.per_emb_discrete_heads.keys())} "
+                            f"in_batch={sorted(_this_batch_ids)} "
+                            f"not_in_batch_this_step={_not_in_batch} "
+                            f"never_seen_so_far={_never_seen} "
+                            f"unknown_emb_ids_in_batch={sorted(_unknown_ids) if _unknown_ids else []}",
+                            flush=True,
+                        )
+
+                    for emb_id in unique_emb_ids:
+                        emb_id = int(emb_id)
+                        if emb_id not in self.per_emb_action_dim:
+                            # Unknown embodiment in batch (shouldn't happen under --dataset-mix,
+                            # but skip rather than crash so other groups still train).
+                            continue
+                        mask = (embodiment_id_flat == emb_id)
+                        idx = mask.nonzero(as_tuple=True)[0]
+                        if idx.numel() == 0:
+                            continue
+                        sub_q = qformer_y_pred[idx]
+                        a_dim = self.per_emb_action_dim[emb_id]
+                        sub_a = actions[idx, :, :a_dim]
+                        _accumulate_dim_losses(
+                            sub_qformer=sub_q,
+                            sub_actions=sub_a,
+                            # Route via per_emb_head_key: usually str(emb_id), but
+                            # 'eef_shared' under --merge-eef-discrete-heads.
+                            heads=self.per_emb_discrete_heads[self.per_emb_head_key[emb_id]],
+                            is_dim_discrete=self.per_emb_is_dim_discrete[emb_id],
+                            per_step_min=self.per_emb_per_step_min[emb_id],
+                            per_step_max=self.per_emb_per_step_max[emb_id],
+                        )
+                else:
+                    # ---- Legacy single-head path (unchanged behavior) ----
+                    _accumulate_dim_losses(
+                        sub_qformer=qformer_y_pred,
+                        sub_actions=actions,
+                        heads=self.discrete_heads,
+                        is_dim_discrete=self.is_dim_discrete,
+                        per_step_min=self.config.openvla_per_step_action_min,
+                        per_step_max=self.config.openvla_per_step_action_max,
+                    )
 
                 # Average all accumulated losses
-                discrete_action_loss = torch.stack(discrete_losses).mean()
-                total_loss = total_loss + (self.config.openvla_discrete_action_loss_lambda * discrete_action_loss)
-                self.discrete_action_loss = discrete_action_loss
-                #print("discrete_action_loss", discrete_action_loss)
-                #exit()
+                if len(discrete_losses) > 0:
+                    discrete_action_loss = torch.stack(discrete_losses).mean()
+                    total_loss = total_loss + (self.config.openvla_discrete_action_loss_lambda * discrete_action_loss)
+                    self.discrete_action_loss = discrete_action_loss
+
+                # Zero-touch unused per-embodiment discrete heads so DDP (with
+                # find_unused_parameters=False) doesn't error on "parameters did not
+                # receive grad". Adds a 0-magnitude term over all params of head
+                # ModuleLists whose canonical head_key was not touched by ANY emb_id
+                # in this batch; gradient is exactly 0 → no training effect.
+                # Operates on canonical head_keys (not emb_ids) so that shared heads
+                # under --merge-eef-discrete-heads aren't double-touched.
+                # Gated on (a) the flag, (b) per_emb_discrete_heads exists, (c) the
+                # discrete aux loss is active. If any condition is false, code path is
+                # unchanged.
+                if (
+                    getattr(self.config, 'zero_touch_unused_discrete_heads', False)
+                    and getattr(self, 'per_emb_discrete_heads', None) is not None
+                ):
+                    _touched_emb_ids = set(
+                        int(e) for e in unique_emb_ids if int(e) in self.per_emb_head_key
+                    )
+                    _touched_head_keys = set(
+                        self.per_emb_head_key[e] for e in _touched_emb_ids
+                    )
+                    _zero_terms = []
+                    for _key, _head_list in self.per_emb_discrete_heads.items():
+                        if _key in _touched_head_keys:
+                            continue
+                        for _dim_head in _head_list:
+                            for _p in _dim_head.parameters():
+                                if _p.requires_grad:
+                                    _zero_terms.append(_p.sum())
+                    if _zero_terms:
+                        # `* 0.0` so optimizer step is unaffected; goal is purely
+                        # autograd-graph reachability for DDP.
+                        total_loss = total_loss + torch.stack(_zero_terms).sum() * 0.0
             # ============================================================================ #
             
         elif self.training_stage == "stage2":

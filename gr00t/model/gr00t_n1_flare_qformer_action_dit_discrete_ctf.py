@@ -324,6 +324,12 @@ class GR00T_N1_5(PreTrainedModel):
         discrete_action_indices = kwargs.pop("discrete_action_indices", None)
         ctf_num_levels = kwargs.pop("ctf_num_levels", 3)
         ctf_num_bins = kwargs.pop("ctf_num_bins", 8)
+        max_num_embodiments = kwargs.pop("max_num_embodiments", 32)
+        debug_discrete_head_usage = kwargs.pop("debug_discrete_head_usage", False)
+        zero_touch_unused_discrete_heads = kwargs.pop("zero_touch_unused_discrete_heads", False)
+        merge_eef_discrete_heads = kwargs.pop("merge_eef_discrete_heads", False)
+        # Mix-only: per-embodiment discrete heads (None = legacy single-head path).
+        per_embodiment_discrete_specs = kwargs.pop("per_embodiment_discrete_specs", None)
         keep_pretrained_action_head_when_no_load = kwargs.pop("keep_pretrained_action_head_when_no_load", False)
         kwargs.pop("debug_pretrained_loading", False)
 
@@ -374,8 +380,13 @@ class GR00T_N1_5(PreTrainedModel):
                 "discrete_action_indices": discrete_action_indices,
                 "ctf_num_levels": ctf_num_levels,
                 "ctf_num_bins": ctf_num_bins,
+                "per_embodiment_discrete_specs": per_embodiment_discrete_specs,
                 "action_horizon": action_horizon,
                 "action_dim": action_dim,
+                "max_num_embodiments": max_num_embodiments,
+                "debug_discrete_head_usage": debug_discrete_head_usage,
+                "zero_touch_unused_discrete_heads": zero_touch_unused_discrete_heads,
+                "merge_eef_discrete_heads": merge_eef_discrete_heads,
             }
 
             if "nvidia/GR00T-N1.5-3B" in pretrained_model_name_or_path:
@@ -522,6 +533,11 @@ class GR00T_N1_5(PreTrainedModel):
                 action_head_cfg.discrete_action_indices = discrete_action_indices if discrete_action_indices is not None else []
                 action_head_cfg.ctf_num_levels = ctf_num_levels
                 action_head_cfg.ctf_num_bins = ctf_num_bins
+                action_head_cfg.per_embodiment_discrete_specs = per_embodiment_discrete_specs
+                action_head_cfg.max_num_embodiments = max_num_embodiments
+                action_head_cfg.debug_discrete_head_usage = debug_discrete_head_usage
+                action_head_cfg.zero_touch_unused_discrete_heads = zero_touch_unused_discrete_heads
+                action_head_cfg.merge_eef_discrete_heads = merge_eef_discrete_heads
 
                 pretrained_model.action_head = FlowmatchingActionHead(action_head_cfg)
                 _copy_action_head_from_snapshot_index(
@@ -567,6 +583,11 @@ class GR00T_N1_5(PreTrainedModel):
                 action_head_cfg.discrete_action_indices = discrete_action_indices if discrete_action_indices is not None else []
                 action_head_cfg.ctf_num_levels = ctf_num_levels
                 action_head_cfg.ctf_num_bins = ctf_num_bins
+                action_head_cfg.per_embodiment_discrete_specs = per_embodiment_discrete_specs
+                action_head_cfg.max_num_embodiments = max_num_embodiments
+                action_head_cfg.debug_discrete_head_usage = debug_discrete_head_usage
+                action_head_cfg.zero_touch_unused_discrete_heads = zero_touch_unused_discrete_heads
+                action_head_cfg.merge_eef_discrete_heads = merge_eef_discrete_heads
 
                 pretrained_model.action_head = FlowmatchingActionHead(action_head_cfg)
                 pretrained_model.config.action_head_cfg = pretrained_model.action_head.config.to_dict()
@@ -857,6 +878,8 @@ class GR00T_N1_5(PreTrainedModel):
         discrete_action_indices = kwargs.pop("discrete_action_indices", None)
         ctf_num_levels = kwargs.pop("ctf_num_levels", 3)
         ctf_num_bins = kwargs.pop("ctf_num_bins", 8)
+        # Mix-only: per-embodiment discrete heads (None = legacy single-head path).
+        per_embodiment_discrete_specs = kwargs.pop("per_embodiment_discrete_specs", None)
 
         update_action_head_cfg = {
                 "num_target_vision_tokens": vision_token_num,
@@ -891,6 +914,7 @@ class GR00T_N1_5(PreTrainedModel):
                 "discrete_action_indices": discrete_action_indices,
                 "ctf_num_levels": ctf_num_levels,
                 "ctf_num_bins": ctf_num_bins,
+                "per_embodiment_discrete_specs": per_embodiment_discrete_specs,
                 "action_horizon": action_horizon,
                 "action_dim": action_dim,
             }

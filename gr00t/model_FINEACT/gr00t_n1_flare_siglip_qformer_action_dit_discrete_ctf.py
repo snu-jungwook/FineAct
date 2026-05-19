@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 from dataclasses import dataclass, field
 from typing import Tuple
 import time
@@ -347,7 +348,15 @@ class GR00T_N1_5(PreTrainedModel):
         #siglip2_text_inputs = {k: v.to(dtype=torch.bfloat16 if v.dtype.is_floating_point else v.dtype) 
         #                       for k, v in siglip2_text_inputs.items()}
         
-        with torch.no_grad():
+        # Use no_grad iff SigLIP is frozen; otherwise let gradients flow so that
+        # tune_siglip_stage1=True actually trains the SigLIP encoders.
+        siglip_trainable = (
+            next(self.siglip2_vision_model.parameters()).requires_grad
+            or next(self.siglip2_text_model.parameters()).requires_grad
+        )
+        grad_ctx = contextlib.nullcontext() if siglip_trainable else torch.no_grad()
+
+        with grad_ctx:
             # Debug: Check text model input
             #print(f"[gr00t_n1_5] Before siglip2_text_model:")
             #print(f"  text_inputs dtype: {siglip2_text_inputs['input_ids'].dtype}")
@@ -458,7 +467,24 @@ class GR00T_N1_5(PreTrainedModel):
         training_stage = kwargs.pop("training_stage", "stage2")
         qformer_checkpoint_path = kwargs.pop("qformer_checkpoint_path", None)
         freeze_qformer_stage2 = kwargs.pop("freeze_qformer_stage2", False)
-        
+        # When True, SigLIP vision+text encoders are jointly trained in stage1
+        # (still frozen in stage2). Default False preserves existing behavior.
+        tune_siglip_stage1 = kwargs.pop("tune_siglip_stage1", False)
+        # When set (int), overrides DiT cross-attention K/V dim AND backbone_embedding_dim
+        # (kept in sync — both feed DiT cross-attn). Use this in stage1 to run an all-1024
+        # SigLIP→QFormer→DiT pipeline (no projection between QFormer and DiT). None=GR00T default.
+        dit_cross_attention_dim = kwargs.pop("dit_cross_attention_dim", None)
+
+        # Script-passed kwargs that the original variant supports but this siglip variant didn't yet accept.
+        # Popped here so they don't leak into super().from_pretrained(**kwargs) and crash.
+        action_horizon = kwargs.pop("action_horizon", 16)
+        action_dim = kwargs.pop("action_dim", 32)
+        stage1_load_qformer_weights = kwargs.pop("stage1_load_qformer_weights", False)
+        qformer_input_time = kwargs.pop("qformer_input_time", "current")
+        flare_input_time = kwargs.pop("flare_input_time", "future")
+        keep_pretrained_action_head_when_no_load = kwargs.pop("keep_pretrained_action_head_when_no_load", False)
+        kwargs.pop("debug_pretrained_loading", False)
+
         # OpenVLA discrete action loss parameters
         openvla_discrete_action_loss_lambda = kwargs.pop("openvla_discrete_action_loss_lambda", 0.0)
         openvla_num_bins = kwargs.pop("openvla_num_bins", 256)
@@ -562,8 +588,7 @@ class GR00T_N1_5(PreTrainedModel):
             trust_remote_code=True,
         )
         pretrained_model.siglip2_vision_model = pretrained_model.siglip2_vision_model.to(device)
-        pretrained_model.siglip2_vision_model.eval()
-        
+
         # Load text model
         print(f"[SigLIP-2] Loading text model to {device}...")
         pretrained_model.siglip2_text_model = SiglipTextModel.from_pretrained(
@@ -573,20 +598,42 @@ class GR00T_N1_5(PreTrainedModel):
             trust_remote_code=True,
         )
         pretrained_model.siglip2_text_model = pretrained_model.siglip2_text_model.to(device)
-        pretrained_model.siglip2_text_model.eval()
-        
-        # Freeze SigLIP-2 parameters
+
+        train_siglip = bool(tune_siglip_stage1 and training_stage == "stage1")
         for param in pretrained_model.siglip2_vision_model.parameters():
-            param.requires_grad = False
+            param.requires_grad = train_siglip
         for param in pretrained_model.siglip2_text_model.parameters():
-            param.requires_grad = False
-        
+            param.requires_grad = train_siglip
+        # We consume last_hidden_state only — the pooler heads on top of both encoders
+        # (SiglipMultiheadAttentionPoolingHead for vision, Linear head for text) never
+        # participate in forward, so they'd cause DDP unused-parameter errors under
+        # ddp_find_unused_parameters=False. Keep them frozen regardless.
+        if hasattr(pretrained_model.siglip2_vision_model, "vision_model") and hasattr(
+            pretrained_model.siglip2_vision_model.vision_model, "head"
+        ):
+            for param in pretrained_model.siglip2_vision_model.vision_model.head.parameters():
+                param.requires_grad = False
+        if hasattr(pretrained_model.siglip2_text_model, "text_model") and hasattr(
+            pretrained_model.siglip2_text_model.text_model, "head"
+        ):
+            for param in pretrained_model.siglip2_text_model.text_model.head.parameters():
+                param.requires_grad = False
+        if train_siglip:
+            pretrained_model.siglip2_vision_model.train()
+            pretrained_model.siglip2_text_model.train()
+        else:
+            pretrained_model.siglip2_vision_model.eval()
+            pretrained_model.siglip2_text_model.eval()
+
         # Update image size
         pretrained_model.siglip2_image_size = getattr(
             pretrained_model.siglip2_vision_model.config, "image_size", 256
         )
-        
-        print(f"[SigLIP-2] Models loaded and frozen on {device}")
+
+        print(
+            f"[SigLIP-2] Models loaded on {device} "
+            f"({'TRAINABLE (stage1 joint training)' if train_siglip else 'frozen'})"
+        )
         
         # ============================================================================ #
         # Load Eagle tokenizer
@@ -599,10 +646,60 @@ class GR00T_N1_5(PreTrainedModel):
         )
         print(f"[Eagle] Tokenizer loaded")
 
+        def _copy_action_head_from_snapshot_index(model, snapshot_path: str, key_map: dict):
+            """Manually copy action_head.* params from the GR00T-N1.5 snapshot into a freshly
+            re-initialized action head (needed when --no-load-action-head is set together with
+            --keep_pretrained_action_head_when_no_load, so we keep pretrained DiT weights while
+            using the current code's config for QFormer/SigLIP additions)."""
+            import os
+            import json
+            index_path = os.path.join(snapshot_path, "model.safetensors.index.json")
+            if not os.path.exists(index_path):
+                print(f"[ACTION_HEAD_COPY] index file not found: {index_path}")
+                return
+            from safetensors.torch import load_file
+
+            with open(index_path, "r") as f:
+                index_data = json.load(f)
+            weight_map = index_data.get("weight_map", {})
+            forward_map = dict(key_map or {})
+            reverse_map = {v: k for k, v in forward_map.items()}
+            source_action_keys = [k for k in weight_map.keys() if k.startswith("action_head.")]
+            model_state = model.action_head.state_dict()
+
+            loaded = 0
+            shard_to_items = {}
+            for src_key in source_action_keys:
+                shard_file = weight_map.get(src_key)
+                dst_key = forward_map.get(src_key, reverse_map.get(src_key, src_key))
+                if dst_key.startswith("action_head."):
+                    dst_key = dst_key[len("action_head."):]
+                shard_to_items.setdefault(shard_file, []).append((src_key, dst_key))
+
+            for shard_file, items in shard_to_items.items():
+                shard_path = os.path.join(snapshot_path, shard_file) if shard_file is not None else None
+                if shard_path is None or (not os.path.exists(shard_path)):
+                    continue
+                shard_state = load_file(shard_path)
+                for src_key, dst_key in items:
+                    if src_key not in shard_state or dst_key not in model_state:
+                        continue
+                    src_tensor = shard_state[src_key]
+                    dst_tensor = model_state[dst_key]
+                    if tuple(src_tensor.shape) != tuple(dst_tensor.shape):
+                        continue
+                    with torch.no_grad():
+                        dst_tensor.copy_(src_tensor.to(device=dst_tensor.device, dtype=dst_tensor.dtype))
+                    loaded += 1
+            print(f"[ACTION_HEAD_COPY] copied {loaded} action_head params from snapshot")
+
         # Handle action head initialization based on load_action_head flag
         if not load_action_head:
-            # Initialize action head from scratch
-            print("Initializing action head from scratch. Only loading backbone.")
+            if keep_pretrained_action_head_when_no_load:
+                print("No-load-actionhead with manual checkpoint copy enabled.")
+                print("Reinitializing action_head from current code config, then copying action_head.* params from snapshot.")
+            else:
+                print("Initializing action head from scratch. Only loading backbone.")
             action_head_cfg = FlowmatchingActionHeadConfig(**pretrained_model.config.action_head_cfg)
             action_head_cfg.num_target_vision_tokens = vision_token_num
             action_head_cfg.flare_loss_lambda = flare_loss_lambda
@@ -644,7 +741,25 @@ class GR00T_N1_5(PreTrainedModel):
             action_head_cfg.ctf_num_levels = ctf_num_levels
             action_head_cfg.ctf_num_bins = ctf_num_bins
 
+            if dit_cross_attention_dim is not None:
+                # All-N-dim pipeline: SigLIP→QFormer→DiT cross-attn at the same dim with
+                # qformer_to_dit_proj as Identity. Both fields are kept in sync because
+                # backbone_embedding_dim feeds vlln/vl_self_attention which then feed DiT
+                # cross-attn — they must match cross_attention_dim.
+                action_head_cfg.backbone_embedding_dim = dit_cross_attention_dim
+                if action_head_cfg.diffusion_model_cfg is not None:
+                    new_dm_cfg = dict(action_head_cfg.diffusion_model_cfg)
+                    new_dm_cfg["cross_attention_dim"] = dit_cross_attention_dim
+                    action_head_cfg.diffusion_model_cfg = new_dm_cfg
+                print(
+                    f"[DIT_DIM] Overriding DiT cross_attention_dim and backbone_embedding_dim "
+                    f"to {dit_cross_attention_dim}"
+                )
+
             pretrained_model.action_head = FlowmatchingActionHead(action_head_cfg)
+            if keep_pretrained_action_head_when_no_load:
+                _copy_action_head_from_snapshot_index(pretrained_model, local_model_path, key_mapping)
+                pretrained_model.config.action_head_cfg = pretrained_model.action_head.config.to_dict()
             
             # ============================================================================ #
             # METHOD 2: Load QFormer weights separately (without resume)
@@ -652,7 +767,7 @@ class GR00T_N1_5(PreTrainedModel):
             # - This preserves ONLY QFormer weights from Stage1 checkpoint
             # - All other training states (optimizer, scheduler, step) start fresh
             # ============================================================================ #
-            if training_stage == "stage2" and qformer_checkpoint_path is not None and use_qformer:
+            if (training_stage == "stage2" or stage1_load_qformer_weights) and qformer_checkpoint_path is not None and use_qformer:
                 print(f"Stage2: Loading QFormer weights from {qformer_checkpoint_path}")
                 import os
                 import json
@@ -846,16 +961,24 @@ class GR00T_N1_5(PreTrainedModel):
                 print("Stage 2: Training DiT with frozen QFormer")
             else:
                 print("Stage 2: Training DiT with fine-tuned QFormer")
-            
+
             pretrained_model.action_head.set_trainable_parameters(
                 tune_projector=tune_projector, tune_diffusion_model=tune_diffusion_model
             )
-            
+
             # Handle QFormer freezing based on config
             if freeze_qformer_stage2:
                 pretrained_model.action_head.freeze_qformer_parameters()
             else:
                 pretrained_model.action_head.unfreeze_qformer_parameters()
+            # qformer_to_dit_proj is only invoked in the stage1 forward branch (it routes
+            # QFormer output to DiT cross-attention when VLM is skipped). In stage2 the VLM
+            # backbone supplies DiT cross-attn directly, so this Linear (created when
+            # qformer_hidden_dim != backbone_embedding_dim) is dead weight and would trigger
+            # the DDP unused-parameter error.
+            if hasattr(pretrained_model.action_head, "qformer_to_dit_proj"):
+                for param in pretrained_model.action_head.qformer_to_dit_proj.parameters():
+                    param.requires_grad = False
         else:
             # Default behavior
             pretrained_model.action_head.set_trainable_parameters(
@@ -911,6 +1034,10 @@ class GR00T_N1_5(PreTrainedModel):
         training_stage = kwargs.pop("training_stage", "stage2")
         freeze_qformer_stage2 = kwargs.pop("freeze_qformer_stage2", False)
         qformer_checkpoint_path = kwargs.pop("qformer_checkpoint_path", None)
+        # Drained here to avoid leaking into super().from_pretrained(**kwargs).
+        # from_same_trained doesn't reload SigLIP, so the flag's effect is owned by from_pretrained.
+        kwargs.pop("tune_siglip_stage1", False)
+        kwargs.pop("dit_cross_attention_dim", None)
 
 
         # OpenVLA discrete action loss parameters (same as from_pretrained)

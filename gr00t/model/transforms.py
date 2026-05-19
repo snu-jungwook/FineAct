@@ -221,14 +221,35 @@ def collate(features: List[dict], eagle_processor) -> dict:
         if key == "eagle_content":
             text_list = []
             image_inputs = []
+            # n_timesteps==1 means the data pipeline used observation_indices=[0]
+            # (single current frame, no future frame). In that mode we MUST NOT split
+            # images into eagle1/eagle2 — all images for each sample belong to eagle1
+            # and the existing <image-N> heuristic (which assumes T=2) would otherwise
+            # mis-route the V images of a single timestep as if they were two timesteps.
+            n_timesteps_seen = set()
             for v in values:
                 curr_text_list = v["text_list"]
                 curr_image_inputs = v["image_inputs"]
                 text_list += curr_text_list
                 image_inputs += curr_image_inputs
+                t = v.get("n_timesteps")
+                if t is not None:
+                    n_timesteps_seen.add(t)
+            if len(n_timesteps_seen) > 1:
+                raise ValueError(
+                    f"[collate] Mixed n_timesteps in a single batch: {n_timesteps_seen}. "
+                    f"All samples in a batch must share the same observation_indices length."
+                )
+            n_timesteps = next(iter(n_timesteps_seen), None)
 
             #########################################################
-            if '<image-6>' in text_list[0]: ###True
+            if n_timesteps == 1:
+                # T=1 path: all images go to eagle1; eagle2_* is not written below.
+                # Mirrors the existing <image-3> branch but works for any num_views.
+                image_inputs_1 = image_inputs
+                image_inputs_2 = None
+                image_count = len(values[0]["image_inputs"]) if values else 0
+            elif '<image-6>' in text_list[0]: ###True
                 #print("image-6 found")
                 text_list = [s.replace('<image-4><image-5><image-6>', '') for s in text_list]
                 image_inputs_1 = [x for i, x in enumerate(image_inputs) if i % 6 in (0, 1, 2)]
@@ -417,7 +438,8 @@ class GR00TTransform(InvertibleModalityTransform):
         """
         # TODO(YL, FH): check if this is correct
         images = batch["images"]  # [V, T, C, H, W]
-        images.shape[0]
+        n_views = int(images.shape[0])
+        n_timesteps = int(images.shape[1])
 
         np_images = rearrange(images, "v t c h w -> (t v) c h w")
         text_content = []
@@ -447,6 +469,12 @@ class GR00TTransform(InvertibleModalityTransform):
             "image_inputs": image_inputs,
             "video_inputs": video_inputs,
             "text_list": text_list,
+            # Forwarded to collate() so it can pick the right eagle1/eagle2 split path:
+            # n_timesteps == 1 (observation_indices=[0], no future frame) means
+            # collate must NOT split images across eagle1/eagle2 — all images for the
+            # sample stay in eagle1 and eagle2_* is left unset.
+            "n_timesteps": n_timesteps,
+            "n_views": n_views,
         }
         inputs = {}
         inputs["eagle_content"] = eagle_content
@@ -686,7 +714,8 @@ class GR00TInferTransform(InvertibleModalityTransform):
         """
         # TODO(YL, FH): check if this is correct
         images = batch["images"]  # [V, T, C, H, W]
-        images.shape[0]
+        n_views = int(images.shape[0])
+        n_timesteps = int(images.shape[1])
 
         np_images = rearrange(images, "v t c h w -> (t v) c h w")
         text_content = []
@@ -716,6 +745,12 @@ class GR00TInferTransform(InvertibleModalityTransform):
             "image_inputs": image_inputs,
             "video_inputs": video_inputs,
             "text_list": text_list,
+            # Forwarded to collate() so it can pick the right eagle1/eagle2 split path:
+            # n_timesteps == 1 (observation_indices=[0], no future frame) means
+            # collate must NOT split images across eagle1/eagle2 — all images for the
+            # sample stay in eagle1 and eagle2_* is left unset.
+            "n_timesteps": n_timesteps,
+            "n_views": n_views,
         }
         inputs = {}
         inputs["eagle_content"] = eagle_content
@@ -985,7 +1020,8 @@ class GR00TTactileTransform(InvertibleModalityTransform):
         """
         # TODO(YL, FH): check if this is correct
         images = batch["images"]  # [V, T, C, H, W]
-        images.shape[0]
+        n_views = int(images.shape[0])
+        n_timesteps = int(images.shape[1])
 
         np_images = rearrange(images, "v t c h w -> (t v) c h w")
         text_content = []
@@ -1015,6 +1051,12 @@ class GR00TTactileTransform(InvertibleModalityTransform):
             "image_inputs": image_inputs,
             "video_inputs": video_inputs,
             "text_list": text_list,
+            # Forwarded to collate() so it can pick the right eagle1/eagle2 split path:
+            # n_timesteps == 1 (observation_indices=[0], no future frame) means
+            # collate must NOT split images across eagle1/eagle2 — all images for the
+            # sample stay in eagle1 and eagle2_* is left unset.
+            "n_timesteps": n_timesteps,
+            "n_views": n_views,
         }
         inputs = {}
         inputs["eagle_content"] = eagle_content

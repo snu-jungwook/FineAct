@@ -455,15 +455,13 @@ class StateActionTransform(InvertibleModalityTransform):
                     raise ValueError(
                         f"Cannot normalize relative rotations: {key} that's converted to {self.target_rotations[key]}"
                     )
-            # If the state is not continuous, we should not use normalization modes other than binary
-            elif (
-                not self.modality_metadata[key].continuous
-                and self.normalization_modes[key] != "binary"
-            ):
-                raise ValueError(
-                    f"{key} is not continuous, so it should be normalized using `binary` mode"
-                )
-            # Initialize the normalizer
+            # Non-continuous (int64) keys (e.g. action.gripper_close in OXE EEF
+            # datasets) used to be rejected here unless mode == "binary". We now
+            # allow any normalization mode on them, falling through to the same
+            # dataset-statistics-based path as continuous keys. This matches
+            # AlinVLA's default behavior (its StateActionProcessor applies the
+            # configured mode — typically min_max — uniformly across int64 and
+            # float dims) and is what the g0_pretrain_v1 mixture needs.
             else:
                 statistics = self.normalization_statistics[key]
             self._normalizers[key] = Normalizer(

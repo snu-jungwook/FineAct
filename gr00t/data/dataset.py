@@ -393,6 +393,11 @@ class LeRobotSingleDataset(Dataset):
                         state_action_meta.end,
                     )
                     stat = np.array(le_statistics[le_modality][stat_name])
+                    # OXE-LeRobot stats.json ships a 1-element scalar `count`
+                    # alongside per-dim arrays (mean/std/min/max/qXX). Skip any
+                    # stat_name whose array doesn't follow the per-dim layout.
+                    if stat.ndim == 0 or stat.shape[0] < state_action_meta.end:
+                        continue
                     dataset_statistics[our_modality][subkey][stat_name] = stat[indices].tolist()
 
         # 3. Full dataset metadata
@@ -1352,16 +1357,23 @@ class LeRobotMixtureDataset(Dataset):
 
         self.tag = EmbodimentTag.NEW_EMBODIMENT.value
         self.merged_metadata: dict[str, DatasetMetadata] = {}
-        # Group metadata by tag
+        # Group metadata by tag, tracking the original index of each dataset so
+        # we can slice ``self.dataset_sampling_weights`` to exactly the
+        # datasets in each tag group. (Previously the full weights list was
+        # passed to every group, which only worked when all datasets shared a
+        # single tag — multi-tag mixtures like ``g0_pretrain_v1`` would crash
+        # in ``compute_overall_statistics`` with a weights/axis length mismatch.)
         all_metadatas: dict[str, list[DatasetMetadata]] = {}
-        for dataset in self.datasets:
-            if dataset.tag not in all_metadatas:
-                all_metadatas[dataset.tag] = []
-            all_metadatas[dataset.tag].append(dataset.metadata)
+        all_indices: dict[str, list[int]] = {}
+        for idx, dataset in enumerate(self.datasets):
+            all_metadatas.setdefault(dataset.tag, []).append(dataset.metadata)
+            all_indices.setdefault(dataset.tag, []).append(idx)
+        weights_all = self.dataset_sampling_weights.tolist()
         for tag, metadatas in all_metadatas.items():
+            tag_weights = [weights_all[i] for i in all_indices[tag]]
             self.merged_metadata[tag] = self.merge_metadata(
                 metadatas=metadatas,
-                dataset_sampling_weights=self.dataset_sampling_weights.tolist(),
+                dataset_sampling_weights=tag_weights,
                 percentile_mixing_method=metadata_config["percentile_mixing_method"],
             )
         for dataset in self.datasets:

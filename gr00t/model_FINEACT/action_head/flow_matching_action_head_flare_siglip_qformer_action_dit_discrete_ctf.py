@@ -29,8 +29,6 @@ from gr00t.model.action_head.action_encoder import (
     SinusoidalPositionalEncoding,
     swish,
 )
-from gr00t.model.trm.layers import rms_norm, LinearSwish, SwiGLU, Attention, RotaryEmbedding, CosSin, CastedEmbedding, CastedLinear
-from gr00t.model.trm.common import trunc_normal_init_
 from .cross_attention_dit import DiT, SelfAttentionTransformer
 
 # ============================================================================ #
@@ -150,8 +148,16 @@ class QFormer(nn.Module):
                 raise ValueError(
                     f"VL fusion inner dim mismatch: {fusion_head_dim} * {fusion_num_heads} != {hidden_dim}"
                 )
-            self.vl_vision_proj = nn.Linear(vision_embed_dim, hidden_dim)
-            self.vl_text_proj = nn.Linear(text_embed_dim, hidden_dim)
+            # SigLIP→fusion-transformer entry: skip the projection entirely when the
+            # token dim already matches the fusion-transformer hidden dim.
+            self.vl_vision_proj = (
+                nn.Identity() if vision_embed_dim == hidden_dim
+                else nn.Linear(vision_embed_dim, hidden_dim)
+            )
+            self.vl_text_proj = (
+                nn.Identity() if text_embed_dim == hidden_dim
+                else nn.Linear(text_embed_dim, hidden_dim)
+            )
             self.vl_fusion_transformer = SelfAttentionTransformer(
                 num_attention_heads=fusion_num_heads,
                 attention_head_dim=fusion_head_dim,
@@ -598,21 +604,33 @@ class FlowmatchingActionHead(nn.Module):
             print(f"Q-former layers: {config.qformer_num_layers}, heads: {config.qformer_num_heads}")
             print(f"Q-former dimensions - hidden: {config.qformer_hidden_dim}, vision: {config.qformer_vision_embed_dim}, text: {config.qformer_text_embed_dim}")
             print(f"Q-former images_per_batch: {config.siglip2_images_per_batch}")
-        
+
+            # QFormer queries live at qformer_hidden_dim (e.g. 1024 for SigLIP-large),
+            # but DiT cross-attention expects backbone_embedding_dim (e.g. 2048 for GR00T-N1.5).
+            # Project QFormer output up for the stage1 DiT cross-attn path.
+            if config.qformer_hidden_dim != config.backbone_embedding_dim:
+                self.qformer_to_dit_proj = nn.Linear(
+                    config.qformer_hidden_dim, config.backbone_embedding_dim
+                )
+            else:
+                self.qformer_to_dit_proj = nn.Identity()
+
         # Reasoning tokens and projector (DiT components, separate from QFormer)
         # Only created when num_reasoning_tokens > 0
         if config.num_reasoning_tokens > 0:
             # Reasoning tokens (used in sa_embs concatenation for DiT input)
             self.reasoning_tokens = nn.Embedding(config.num_reasoning_tokens, self.input_embedding_dim)
             nn.init.normal_(self.reasoning_tokens.weight, mean=0.0, std=0.02)
-            
-            # Projector for aligning DiT reasoning hidden states with Q-former output
+
+            # Projector for aligning DiT reasoning hidden states with QFormer output.
+            # Target dim is qformer_hidden_dim (matches qformer_y_pred), NOT backbone_embedding_dim,
+            # so the stage2 cosine-similarity alignment loss compares same-shape tensors.
             self.reasoning_projector = nn.Sequential(
-                nn.Linear(self.input_embedding_dim, config.backbone_embedding_dim),
+                nn.Linear(self.input_embedding_dim, config.qformer_hidden_dim),
                 nn.SiLU(),
-                nn.Linear(config.backbone_embedding_dim, config.backbone_embedding_dim),
+                nn.Linear(config.qformer_hidden_dim, config.qformer_hidden_dim),
                 nn.SiLU(),
-                nn.Linear(config.backbone_embedding_dim, config.backbone_embedding_dim)
+                nn.Linear(config.qformer_hidden_dim, config.qformer_hidden_dim)
             )
             print(f"Reasoning tokens enabled: {config.num_reasoning_tokens} tokens for DiT")
         # ============================================================================ #
@@ -883,13 +901,14 @@ class FlowmatchingActionHead(nn.Module):
             vl_embs = backbone_output.backbone_features
             device = vl_embs.device
         
-        # Stage1: Use QFormer output as encoder_hidden_states for DiT
-        # Stage2: Use backbone_features as encoder_hidden_states for DiT
+        # Stage1: Use QFormer output (projected to DiT cross-attn dim) as encoder_hidden_states.
+        # Stage2: Use backbone_features as encoder_hidden_states for DiT.
         if self.training_stage == "stage1" and self.use_qformer:
-            # Stage1: DiT cross-attends to QFormer queries
-            encoder_hidden_states = qformer_y_pred  # (B, num_qformer_queries, backbone_embedding_dim)
+            # qformer_y_pred is (B, K, qformer_hidden_dim); project to backbone_embedding_dim
+            # so DiT cross-attention K/V projection (in_features=backbone_embedding_dim) accepts it.
+            encoder_hidden_states = self.qformer_to_dit_proj(qformer_y_pred)
             encoder_attention_mask = None  # QFormer queries don't need masking
-            vl_embs = encoder_hidden_states 
+            vl_embs = encoder_hidden_states
         else:
             # Stage2 or no QFormer: DiT cross-attends to backbone features
             encoder_hidden_states = vl_embs  # (B, L, backbone_embedding_dim)

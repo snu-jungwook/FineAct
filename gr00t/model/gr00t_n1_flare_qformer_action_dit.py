@@ -315,7 +315,8 @@ class GR00T_N1_5(PreTrainedModel):
         flare_input_time = kwargs.pop("flare_input_time", "future")
         keep_pretrained_action_head_when_no_load = kwargs.pop("keep_pretrained_action_head_when_no_load", False)
         kwargs.pop("debug_pretrained_loading", False)
-        
+        max_num_embodiments = kwargs.pop("max_num_embodiments", 32)
+
 
         print(f"pretrained_model_name_or_path: {pretrained_model_name_or_path}")
         # get the current model path being downloaded
@@ -355,6 +356,7 @@ class GR00T_N1_5(PreTrainedModel):
                 "flare_input_time": flare_input_time,
                 "action_horizon": action_horizon,
                 "action_dim": action_dim,
+                "max_num_embodiments": max_num_embodiments,
             }
 
             if "nvidia/GR00T-N1.5-3B" in pretrained_model_name_or_path:
@@ -484,6 +486,7 @@ class GR00T_N1_5(PreTrainedModel):
                 action_head_cfg.freeze_qformer_stage2 = freeze_qformer_stage2
                 action_head_cfg.qformer_input_time = qformer_input_time
                 action_head_cfg.flare_input_time = flare_input_time
+                action_head_cfg.max_num_embodiments = max_num_embodiments
 
                 pretrained_model.action_head = FlowmatchingActionHead(action_head_cfg)
                 _copy_action_head_from_snapshot_index(pretrained_model, local_model_path, key_mapping)
@@ -514,6 +517,7 @@ class GR00T_N1_5(PreTrainedModel):
                 action_head_cfg.freeze_qformer_stage2 = freeze_qformer_stage2
                 action_head_cfg.qformer_input_time = qformer_input_time
                 action_head_cfg.flare_input_time = flare_input_time
+                action_head_cfg.max_num_embodiments = max_num_embodiments
 
                 pretrained_model.action_head = FlowmatchingActionHead(action_head_cfg)
                 pretrained_model.config.action_head_cfg = pretrained_model.action_head.config.to_dict()
